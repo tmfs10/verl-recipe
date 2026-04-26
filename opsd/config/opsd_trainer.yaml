@@ -1,0 +1,60 @@
+hydra:
+  searchpath:
+    - file://verl/trainer/config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+data:
+  return_raw_chat: true
+
+reward:
+  reward_model:
+    enable: false
+
+critic:
+  enable: false
+
+algorithm:
+  adv_estimator: grpo
+  opsd:
+    enable: true
+    mode: opsd
+    teacher_source: ground_truth
+    teacher_model: actor
+    teacher_ema_rate: 0.05
+    teacher_ema_cpu_offload: true
+    sdpo_distill_only_failed: true
+    sdpo_exclude_self_success: true
+    max_prompt_length: null
+    truncation: null
+    ground_truth_field: ground_truth_answer
+    teacher_prompt_style: append_instruction
+    teacher_apply_chat_template_kwargs: {}
+    distill_loss: topk_jsd
+    topk: 16
+    distill_beta: 0.5
+    distill_token_clip: null
+    distill_token_clip_tail: true
+    distill_max_response_tokens: null
+    mix_weight: 0.5
+    balance_mode: grad_norm
+    balance_param_subset: lm_head
+    separate_backward: true
+    distill_backward_scale: 1.0
+    rlvr_backward_scale: 1.0
+    rlvr_warmup_steps: 0
+    offpolicy_is_mode: sequence
+    offpolicy_is_clip: 2.0
+    behavior_logprob_source: rollout
+    log_diagnostics: false
+    debug_print_interval: 0
+    debug_num_tokens: 8
+
+trainer:
+  project_name: verl-opsd
+
+actor_rollout_ref:
+  rollout:
+    calculate_log_probs: true

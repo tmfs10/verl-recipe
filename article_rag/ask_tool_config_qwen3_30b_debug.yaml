@@ -1,0 +1,64 @@
+tools:
+  - class_name: recipe.article_rag.ask_tool.AskTool
+    config:
+      ask_service_url: ${oc.env:VERL_ARTICLE_RAG_ASK_URL,http://127.0.0.1:8001/ask}
+      embedder_checkpoint_dir: /lustre/fsw/portfolios/llmservice/users/siddjain/nemo-run/output/s_embedding/retrieval_embedder_qwen3emb8b_ctx40k_bs128_mb4_lr1e5_v2
+      index_path: /lustre/fsw/portfolios/llmservice/users/siddjain/nemo-run/output/s_embedding/article_rag_index_full_qwen3emb8b/index.faiss
+      corpus_path: /lustre/fsw/portfolios/llmservice/users/siddjain/nemo-run/output/s_embedding/article_rag_index_full_qwen3emb8b/corpus.jsonl
+      offsets_path: /lustre/fsw/portfolios/llmservice/users/siddjain/nemo-run/output/s_embedding/article_rag_index_full_qwen3emb8b/corpus_offsets.npy
+      answer_model: /lustre/fsw/portfolios/llmservice/users/siddjain/hf_models/Qwen3-30B-A3B-Thinking-2507
+      service_cuda_visible_devices: "0,1,2,3,4,5,6,7"
+      answer_tensor_parallel_size: 8
+      answer_gpu_memory_utilization: 0.60
+      answer_max_model_len: 40960
+      answer_max_num_seqs: 1
+      answer_max_num_batched_tokens: 8192
+      answer_enable_chunked_prefill: true
+      answer_dtype: auto
+      answer_extra_args: []
+      answer_system_prompt: "Answer using only the retrieved articles. One article is the closest article for the focal ticker when available; a second article may be the closest overall article when it is from a different ticker. Be concise. Do not include hidden reasoning, analysis, markdown, or <think> blocks. If the articles are not relevant, answer exactly INSUFFICIENT_EVIDENCE."
+      ask_server_use_faiss: true
+      ask_server_faiss_gpu: true
+      ask_server_faiss_initial_k: 256
+      ask_server_faiss_max_k: 0
+      ask_server_exact_search_max_candidates: 8192
+      ask_server_use_amp: true
+      enable_global_rate_limit: false
+      num_workers: 1
+      rate_limit: 1
+      timeout: 240
+      topk: 1
+      return_retrievals: true
+      debug_logging: true
+      post_tool_instruction: "Do not call tools again. No forecast tool exists. Return only <quantiles>...</quantiles>, where the tag body is a JSON object with exactly keys \"0.1\", \"0.5\", and \"0.9\" and numeric percent-change forecast values. Do not use n, placeholders, prose, markdown, or extra keys."
+      type: native
+    tool_schema:
+      type: function
+      function:
+        name: ask
+        description: >-
+          Answer the user's question using indexed articles published on or
+          before the cutoff date: the closest focal-ticker article plus, when
+          different, the closest overall article.
+        parameters:
+          type: object
+          properties:
+            question:
+              type: string
+              description: The natural-language question to answer.
+            ticker:
+              type: string
+              description: The focal stock ticker for the forecasting task or question context.
+            cutoff_date:
+              type: string
+              description: ISO date or datetime. Only articles published on or before this cutoff are searchable.
+            window_start:
+              type: string
+              description: Optional forecast window start date for grounding/prompting.
+            window_end:
+              type: string
+              description: Optional forecast window end date for grounding/prompting.
+          required:
+            - question
+            - ticker
+            - cutoff_date
