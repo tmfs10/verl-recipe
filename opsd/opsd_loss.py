@@ -1,3 +1,4 @@
+import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -97,7 +98,15 @@ def compute_sparse_topk_tail_generalized_divergence(
     token_clip: float | None = None,
     clip_tail: bool = True,
 ) -> torch.Tensor:
-    """Compute token-level generalized divergence on union-top-k support plus one tail bucket.
+    """Legacy sparse divergence helper; disabled for OPSD training.
+
+    The old call path formed the explicit support from the union of actor and
+    teacher top-k IDs, but appended each model's *own-top-k* residual as its
+    tail. A token present only in the other model's top-k was therefore counted
+    explicitly and again inside this residual. Those vectors are not a shared
+    probability partition, so the resulting value is not a valid JSD/KL.
+    Runtime OPSD configuration now rejects this objective and uses sampled
+    reverse KL only. This helper remains temporarily for regression analysis.
 
     ``beta=0`` recovers forward KL ``KL(teacher || student)``, ``beta=1`` recovers
     reverse KL ``KL(student || teacher)``, and ``beta=0.5`` gives the standard JSD.
@@ -258,16 +267,43 @@ def compute_sampled_reverse_kl_surrogate_token_loss(
     student_log_probs: torch.Tensor,
     teacher_log_probs: torch.Tensor,
 ) -> torch.Tensor:
-    """Tokenwise score-function surrogate for sampled reverse KL.
+    """Tokenwise baseline-reduced score-function surrogate for reverse KL.
 
     A literal sampled reverse-KL value ``log p_student(y) - log p_teacher(y)``
     is not a good direct optimization loss when treating sampled tokens as
     fixed data. This surrogate yields the right first-order direction on the
-    sampled student tokens while stopping gradient through the teacher branch.
+    sampled student tokens while stopping gradient through the coefficient and
+    teacher branch.
+
+    The exact score-function coefficient contains ``+ 1``, but that term is an
+    action-independent baseline because ``E_p[grad log p] == 0``. Omitting it
+    leaves the expected reverse-KL gradient unchanged, reduces finite-sample
+    variance, and makes an identical student/teacher pair produce exactly zero
+    empirical gradient.
     """
 
     reverse_kl_estimate = compute_sampled_reverse_kl_token_estimate(student_log_probs, teacher_log_probs).detach()
-    return -((reverse_kl_estimate + 1.0) * student_log_probs)
+    return reverse_kl_estimate * student_log_probs
+
+
+def compute_negative_sampled_reverse_kl_advantages(
+    student_current_log_probs: torch.Tensor,
+    teacher_log_probs: torch.Tensor,
+) -> torch.Tensor:
+    """Return fixed token evidence ``log q_teacher - log p_current``.
+
+    The student term is recomputed by the learner from the current unsteered
+    actor. It is deliberately distinct from the rollout behavior log-probability,
+    which remains the old-policy anchor in PPO. Both inputs are detached so the
+    evidence cannot create a second gradient route.
+    """
+
+    if student_current_log_probs.shape != teacher_log_probs.shape:
+        raise ValueError(
+            "student_current_log_probs and teacher_log_probs must match, got "
+            f"{student_current_log_probs.shape} vs {teacher_log_probs.shape}"
+        )
+    return (teacher_log_probs.detach() - student_current_log_probs.detach()).detach()
 
 
 def compute_sparse_topk_alignment_metrics(
@@ -347,26 +383,422 @@ def compute_teacher_is_weights(
             f"{teacher_old_log_probs.shape} vs {student_behavior_log_probs.shape}"
         )
 
+    # ``response_mask`` is the sampling/attention mask here, not necessarily
+    # the narrower RL loss mask.  A sequence likelihood ratio must include
+    # every token sampled from the behavior policy.
+    sampling_mask = response_mask
     log_ratio = teacher_old_log_probs - student_behavior_log_probs
-    safe_log_ratio = torch.clamp(log_ratio, min=-20.0, max=20.0)
     if mode == "token":
+        safe_log_ratio = torch.clamp(log_ratio, min=-20.0, max=20.0)
         weights = torch.exp(safe_log_ratio)
+        raw_log_weight = log_ratio[sampling_mask.bool()]
+        unclipped_weight_values = weights[sampling_mask.bool()]
     elif mode == "sequence":
-        seq_log_ratio = (safe_log_ratio * response_mask).sum(dim=-1, keepdim=True)
-        seq_log_ratio = torch.clamp(seq_log_ratio, min=-20.0, max=20.0)
-        weights = torch.exp(seq_log_ratio).expand_as(safe_log_ratio)
+        # Sequence ratios must aggregate raw masked log-ratios before numerical
+        # clipping. Per-token clipping destroys legitimate cancellation.
+        raw_seq_log_ratio = (log_ratio * sampling_mask).sum(dim=-1, keepdim=True)
+        seq_log_ratio = torch.clamp(raw_seq_log_ratio, min=-20.0, max=20.0)
+        seq_weights = torch.exp(seq_log_ratio)
+        weights = seq_weights.expand_as(log_ratio)
+        valid_sequences = sampling_mask.sum(dim=-1, keepdim=True) > 0
+        raw_log_weight = raw_seq_log_ratio[valid_sequences]
+        unclipped_weight_values = seq_weights[valid_sequences]
     else:
         raise ValueError(f"Unsupported teacher IS mode: {mode}")
 
-    weights = weights * response_mask
-    unclipped_mean = (weights * response_mask).sum() / response_mask.sum().clamp_min(1.0)
+    weights = weights * sampling_mask
+    unclipped_mean = unclipped_weight_values.mean() if unclipped_weight_values.numel() else weights.new_tensor(0.0)
+    clipped_weight_values = unclipped_weight_values.clamp(max=clip)
     weights = weights.clamp(max=clip).detach()
+    if clipped_weight_values.numel():
+        ess = clipped_weight_values.sum().square() / clipped_weight_values.square().sum().clamp_min(1e-30)
+        ess_fraction = ess / clipped_weight_values.numel()
+        weight_min = clipped_weight_values.min()
+        weight_max = clipped_weight_values.max()
+        lower_floor_fraction = (raw_log_weight <= -20.0).float().mean()
+        upper_floor_fraction = (raw_log_weight >= 20.0).float().mean()
+        upper_clip_fraction = (unclipped_weight_values > clip).float().mean()
+    else:
+        ess = weights.new_tensor(0.0)
+        ess_fraction = weights.new_tensor(0.0)
+        weight_min = weights.new_tensor(0.0)
+        weight_max = weights.new_tensor(0.0)
+        lower_floor_fraction = weights.new_tensor(0.0)
+        upper_floor_fraction = weights.new_tensor(0.0)
+        upper_clip_fraction = weights.new_tensor(0.0)
     metrics = {
         "opsd/is_weight_mean": unclipped_mean.item(),
-        "opsd/is_weight_max": weights.max().item(),
-        "opsd/is_weight_min": weights.min().item(),
+        "opsd/is_weight_max": weight_max.item(),
+        "opsd/is_weight_min": weight_min.item(),
+        "opsd/is_effective_sample_size": ess.item(),
+        "opsd/is_effective_sample_size_fraction": ess_fraction.item(),
+        "opsd/is_log_ratio_lower_floor_fraction": lower_floor_fraction.item(),
+        "opsd/is_log_ratio_upper_floor_fraction": upper_floor_fraction.item(),
+        "opsd/is_upper_clip_fraction": upper_clip_fraction.item(),
     }
     return weights, metrics
+
+
+def shape_advantages_with_centered_teacher_evidence(
+    advantages: torch.Tensor,
+    teacher_evidence_scores: torch.Tensor,
+    response_mask: torch.Tensor,
+    *,
+    shaping_mask: torch.Tensor | None = None,
+    scale: float = 1.0,
+    normalize: str | None = None,
+    clip_z: float | None = None,
+    allow_token_sign_flip: bool = False,
+    max_delta_fraction: float | None = None,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Redistribute response-level GRPO advantages over actual response tokens.
+
+    ``teacher_evidence_scores`` is detached before use.  The centered shaping
+    delta sums to zero independently for every response, so this changes only
+    *where* the verifier-derived advantage is assigned, never its response
+    total.  Tokens outside ``shaping_mask`` -- including every padded token --
+    are bitwise unchanged.  Prompt tokens cannot enter this function because
+    all tensors are defined solely on VERL's response axis.
+    """
+
+    if advantages.shape != teacher_evidence_scores.shape or advantages.shape != response_mask.shape:
+        raise ValueError(
+            "advantages, teacher_evidence_scores, and response_mask must have matching shapes, got "
+            f"{advantages.shape}, {teacher_evidence_scores.shape}, and {response_mask.shape}"
+        )
+    if advantages.ndim != 2:
+        raise ValueError(f"advantage shaping requires [batch, response] tensors, got {advantages.shape}")
+    if not torch.isfinite(advantages).all() or not torch.isfinite(teacher_evidence_scores).all():
+        raise ValueError("advantage shaping inputs must be finite")
+    if not math.isfinite(float(scale)) or scale < 0.0:
+        raise ValueError(f"scale must be finite and non-negative, got {scale}")
+    if clip_z is not None and (not math.isfinite(float(clip_z)) or clip_z <= 0.0):
+        raise ValueError(f"clip_z must be finite and positive when set, got {clip_z}")
+    if max_delta_fraction is not None and (
+        not math.isfinite(float(max_delta_fraction)) or max_delta_fraction <= 0.0
+    ):
+        raise ValueError(
+            "max_delta_fraction must be finite and positive when set, "
+            f"got {max_delta_fraction}"
+        )
+
+    response_mask_bool = response_mask.bool()
+    response_mask_f = response_mask_bool.to(dtype=advantages.dtype)
+    if shaping_mask is None:
+        shaping_mask_bool = response_mask_bool
+    else:
+        if shaping_mask.shape != response_mask.shape:
+            raise ValueError(
+                f"shaping_mask must match response_mask, got {shaping_mask.shape} vs {response_mask.shape}"
+            )
+        shaping_mask_bool = shaping_mask.bool()
+        if torch.any(shaping_mask_bool & ~response_mask_bool):
+            raise ValueError("advantage shaping mask must be a subset of the actual response-token mask")
+    shaping_mask_f = shaping_mask_bool.to(dtype=advantages.dtype)
+
+    scores = teacher_evidence_scores.detach().to(dtype=advantages.dtype)
+    mask_sum = shaping_mask_f.sum(dim=-1, keepdim=True)
+    active = mask_sum > 0
+    safe_mask_sum = mask_sum.clamp_min(1.0)
+    score_mean = (scores * shaping_mask_f).sum(dim=-1, keepdim=True) / safe_mask_sum
+    centered = (scores - score_mean) * shaping_mask_f
+
+    if normalize in (None, "none"):
+        z = centered
+    elif normalize == "std":
+        denom = (centered.square().sum(dim=-1, keepdim=True) / safe_mask_sum).sqrt()
+        z = centered / denom.clamp_min(eps)
+    elif normalize == "mean_abs":
+        denom = centered.abs().sum(dim=-1, keepdim=True) / safe_mask_sum
+        z = centered / denom.clamp_min(eps)
+    elif normalize == "range":
+        masked_max = scores.masked_fill(~shaping_mask_bool, float("-inf")).max(dim=-1, keepdim=True).values
+        masked_min = scores.masked_fill(~shaping_mask_bool, float("inf")).min(dim=-1, keepdim=True).values
+        denom = (masked_max - masked_min).masked_fill(~active, 1.0)
+        z = centered / denom.clamp_min(eps)
+    else:
+        raise ValueError(f"Unsupported advantage shaping normalize mode: {normalize}")
+
+    z = z.masked_fill(~active, 0.0) * shaping_mask_f
+    if clip_z is not None:
+        z = z.clamp(min=-clip_z, max=clip_z) * shaping_mask_f
+        # Clipping can move the mean. Re-center so conservation remains exact.
+        z = (z - (z * shaping_mask_f).sum(dim=-1, keepdim=True) / safe_mask_sum) * shaping_mask_f
+
+    response_lengths = response_mask_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    response_advantage = (advantages * response_mask_f).sum(dim=-1, keepdim=True) / response_lengths
+    # This algorithm redistributes one sequence-level verifier/GRPO advantage.
+    # Refuse token-varying advantages rather than silently changing the meaning
+    # of another estimator (GAE, RLOO variants, etc.). GRPO broadcasts its
+    # scalar group-relative advantage identically over all valid response tokens.
+    response_advantage_deviation = (
+        (advantages - response_advantage).abs() * response_mask_f
+    ).max(dim=-1).values
+    if torch.any(response_advantage_deviation > 1e-6):
+        raise ValueError(
+            "advantage shaping requires a sequence-level advantage broadcast "
+            "over every actual response token (the GRPO contract)"
+        )
+    effective_scale = torch.full_like(response_advantage, float(scale))
+    cap_bound = torch.full_like(response_advantage, float("inf"))
+    if max_delta_fraction is not None and scale > 0.0:
+        # delta / |A| == effective_scale * z. Scaling the entire centered
+        # vector preserves zero mass exactly while enforcing the symmetric
+        # per-token bound on both positive and negative redistributions.
+        z_abs_max = z.abs().masked_fill(~shaping_mask_bool, 0.0).max(
+            dim=-1, keepdim=True
+        ).values
+        cap_bound = torch.where(
+            z_abs_max > 0.0,
+            float(max_delta_fraction) / z_abs_max.clamp_min(eps),
+            torch.full_like(z_abs_max, float("inf")),
+        ).masked_fill(~active, 0.0)
+        effective_scale = torch.minimum(effective_scale, cap_bound)
+
+    sign_bound = torch.full_like(response_advantage, float("inf"))
+    if not allow_token_sign_flip and scale > 0.0:
+        z_max = z.masked_fill(~shaping_mask_bool, float("-inf")).max(dim=-1, keepdim=True).values
+        z_min = z.masked_fill(~shaping_mask_bool, float("inf")).min(dim=-1, keepdim=True).values
+        positive_bound = torch.where(
+            z_min < 0.0,
+            1.0 / (-z_min).clamp_min(eps),
+            torch.full_like(z_min, float("inf")),
+        )
+        negative_bound = torch.where(
+            z_max > 0.0,
+            1.0 / z_max.clamp_min(eps),
+            torch.full_like(z_max, float("inf")),
+        )
+        sign_bound = torch.where(
+            response_advantage > 0.0,
+            positive_bound,
+            torch.where(response_advantage < 0.0, negative_bound, torch.zeros_like(response_advantage)),
+        ).masked_fill(~active, 0.0)
+        effective_scale = torch.minimum(effective_scale, sign_bound)
+
+    delta = effective_scale * response_advantage.abs() * z
+    # Outside the response/shaping mask, preserve the input exactly. This is
+    # stronger than relying on the downstream PPO mask to ignore PAD entries.
+    shaped_advantages = torch.where(shaping_mask_bool, advantages + delta, advantages)
+    negative_tokens = (response_advantage < 0.0) & shaping_mask_bool
+    positive_tokens = (response_advantage > 0.0) & shaping_mask_bool
+    if not allow_token_sign_flip:
+        # A scale exactly on the analytic sign bound can cross zero by one ULP
+        # in float32. Clamp only those selected tokens back to the boundary;
+        # the represented-mass correction below accounts for this adjustment.
+        shaped_advantages = torch.where(
+            positive_tokens,
+            shaped_advantages.clamp_min(0.0),
+            shaped_advantages,
+        )
+        shaped_advantages = torch.where(
+            negative_tokens,
+            shaped_advantages.clamp_max(0.0),
+            shaped_advantages,
+        )
+
+    # Centering ``z`` makes the redistribution zero-sum algebraically, but a
+    # long float32 response can retain a small stored-token residual after the
+    # additions above. Measure the actual represented deltas in float64 and
+    # remove that residual from the largest-magnitude selected token. Choosing
+    # that token makes the correction maximally far from a sign boundary. This
+    # is part of the algorithm (and the independent verifier), not a relaxed
+    # audit tolerance.
+    response_delta_before_correction = (
+        (shaped_advantages.double() - advantages.double())
+        * response_mask_bool.to(dtype=torch.float64)
+    ).sum(dim=-1)
+    if max_delta_fraction is None:
+        # Without a delta cap, the largest-magnitude shaped token is farthest
+        # from the no-sign-flip boundary and is the safest correction target.
+        correction_indices = shaped_advantages.abs().masked_fill(
+            ~shaping_mask_bool, float("-inf")
+        ).argmax(dim=-1, keepdim=True)
+    else:
+        # With a symmetric delta cap, the largest-magnitude shaped token can
+        # itself be sitting on the cap. Choose the token with the most slack in
+        # the direction required by the represented-mass correction. This
+        # preserves both conservation and the configured cap rather than
+        # accepting a small post-correction overshoot.
+        current_delta = shaped_advantages.double() - advantages.double()
+        cap_abs = (
+            response_advantage.abs().double()
+            * float(max_delta_fraction)
+        ).expand_as(current_delta)
+        lower_delta = -cap_abs
+        upper_delta = cap_abs
+        if not allow_token_sign_flip:
+            expanded_advantage = response_advantage.double().expand_as(current_delta)
+            lower_delta = torch.where(
+                expanded_advantage > 0.0,
+                torch.maximum(lower_delta, -expanded_advantage),
+                lower_delta,
+            )
+            upper_delta = torch.where(
+                expanded_advantage < 0.0,
+                torch.minimum(upper_delta, -expanded_advantage),
+                upper_delta,
+            )
+            zero_advantage = expanded_advantage == 0.0
+            lower_delta = lower_delta.masked_fill(zero_advantage, 0.0)
+            upper_delta = upper_delta.masked_fill(zero_advantage, 0.0)
+        residual_column = response_delta_before_correction.unsqueeze(-1)
+        correction_slack = torch.where(
+            residual_column >= 0.0,
+            current_delta - lower_delta,
+            upper_delta - current_delta,
+        ).masked_fill(~shaping_mask_bool, float("-inf"))
+        correction_indices = correction_slack.argmax(dim=-1, keepdim=True)
+        selected_slack = correction_slack.gather(
+            dim=-1, index=correction_indices
+        ).squeeze(-1)
+        insufficient_slack = (
+            active.squeeze(-1)
+            & (selected_slack + 1e-7 < response_delta_before_correction.abs())
+        )
+        if torch.any(insufficient_slack):
+            raise RuntimeError(
+                "No selected response token has enough cap/sign slack for the "
+                "float32 conservation correction"
+            )
+    correction_values = shaped_advantages.gather(dim=-1, index=correction_indices)
+    # The residual is accumulated exactly over the represented float32 token
+    # values in float64, but the corrected token must itself be stored back in
+    # float32.  For a large-magnitude uncapped token, one float32 ULP can be
+    # larger than a fixed 1e-6 audit threshold.  Track the *actual arithmetic
+    # roundoff bound* from (a) casting the residual to float32 and (b) the
+    # float32 subtraction.  This remains a strict conservation check: any
+    # residual beyond those two unavoidable rounding operations is an error.
+    response_delta_correction = response_delta_before_correction.to(
+        dtype=shaped_advantages.dtype
+    )
+    corrected_values = correction_values - response_delta_correction.unsqueeze(-1)
+    residual_cast_roundoff = (
+        response_delta_before_correction
+        - response_delta_correction.double()
+    ).abs()
+    correction_subtract_roundoff = (
+        corrected_values.double()
+        - (
+            correction_values.double()
+            - response_delta_correction.double().unsqueeze(-1)
+        )
+    ).abs().squeeze(-1)
+    conservation_roundoff_bound = torch.where(
+        active.squeeze(-1),
+        residual_cast_roundoff + correction_subtract_roundoff,
+        torch.zeros_like(response_delta_before_correction),
+    )
+    corrected_values = torch.where(active, corrected_values, correction_values)
+    shaped_advantages = shaped_advantages.scatter(
+        dim=-1, index=correction_indices, src=corrected_values
+    )
+
+    applied_delta = torch.where(
+        shaping_mask_bool,
+        shaped_advantages - advantages,
+        torch.zeros_like(advantages),
+    )
+    response_delta_after_correction = (
+        (shaped_advantages.double() - advantages.double())
+        * response_mask_bool.to(dtype=torch.float64)
+    ).sum(dim=-1)
+    shaping_delta_after_correction = (
+        (shaped_advantages.double() - advantages.double())
+        * shaping_mask_bool.to(dtype=torch.float64)
+    ).sum(dim=-1)
+    conservation_error = shaping_delta_after_correction.abs()
+    response_conservation_error = response_delta_after_correction.abs()
+    conservation_roundoff_excess = (
+        response_conservation_error - conservation_roundoff_bound
+    ).clamp_min(0.0)
+    outside_delta = (shaped_advantages - advantages).masked_fill(shaping_mask_bool, 0.0)
+    pad_delta = (shaped_advantages - advantages).masked_fill(response_mask_bool, 0.0)
+    valid_delta = applied_delta[shaping_mask_bool]
+    centered_valid = z[shaping_mask_bool]
+    valid_nonzero_advantage = shaping_mask_bool & (response_advantage.abs() > eps)
+    delta_fraction = torch.zeros_like(applied_delta)
+    delta_fraction[valid_nonzero_advantage] = (
+        applied_delta[valid_nonzero_advantage].abs()
+        / response_advantage.expand_as(applied_delta)[valid_nonzero_advantage].abs()
+    )
+    negative_to_positive = (shaped_advantages > 0.0) & negative_tokens
+    positive_to_negative = (shaped_advantages < 0.0) & positive_tokens
+    if not allow_token_sign_flip and (
+        torch.any(negative_to_positive) or torch.any(positive_to_negative)
+    ):
+        raise RuntimeError(
+            "the conservation residual correction crossed a verifier-advantage sign boundary"
+        )
+
+    def _mean_or_zero(values: torch.Tensor) -> float:
+        return values.float().mean().detach().item() if values.numel() else 0.0
+
+    def _max_abs_or_zero(values: torch.Tensor) -> float:
+        return values.float().abs().max().detach().item() if values.numel() else 0.0
+
+    metrics = {
+        "opsd/advantage_shaping_active_rate": active.float().mean().detach().item(),
+        "opsd/advantage_shaping_token_rate": (
+            shaping_mask_f.sum() / response_mask_f.sum().clamp_min(1.0)
+        ).detach().item(),
+        "opsd/advantage_shaping_token_count": shaping_mask_f.sum().detach().item(),
+        "opsd/advantage_shaping_response_token_count": response_mask_f.sum().detach().item(),
+        "opsd/advantage_shaping_sequence_advantage_deviation_max": _max_abs_or_zero(
+            response_advantage_deviation
+        ),
+        "opsd/advantage_shaping_score_mean": _mean_or_zero(scores[shaping_mask_bool]),
+        "opsd/advantage_shaping_centered_mean": _mean_or_zero(centered_valid),
+        "opsd/advantage_shaping_centered_abs_max": _max_abs_or_zero(centered_valid),
+        "opsd/advantage_shaping_delta_mean": _mean_or_zero(valid_delta),
+        "opsd/advantage_shaping_delta_abs_max": _max_abs_or_zero(valid_delta),
+        "opsd/advantage_shaping_pre_correction_error_max": _max_abs_or_zero(
+            response_delta_before_correction
+        ),
+        "opsd/advantage_shaping_correction_abs_max": _max_abs_or_zero(
+            response_delta_before_correction
+        ),
+        "opsd/advantage_shaping_effective_scale_mean": (
+            effective_scale[active].float().mean().detach().item() if active.any() else 0.0
+        ),
+        "opsd/advantage_shaping_delta_fraction_abs_max": _max_abs_or_zero(
+            delta_fraction[valid_nonzero_advantage]
+        ),
+        "opsd/advantage_shaping_delta_cap_active_rate": (
+            ((cap_bound < float(scale)) & active).float().sum()
+            / active.float().sum().clamp_min(1.0)
+        ).detach().item() if max_delta_fraction is not None else 0.0,
+        "opsd/advantage_shaping_sign_bound_active_rate": (
+            ((sign_bound < float(scale)) & active).float().sum()
+            / active.float().sum().clamp_min(1.0)
+        ).detach().item() if not allow_token_sign_flip else 0.0,
+        "opsd/advantage_shaping_max_delta_fraction": (
+            float(max_delta_fraction) if max_delta_fraction is not None else -1.0
+        ),
+        "opsd/advantage_shaping_total_error_max": _max_abs_or_zero(conservation_error),
+        "opsd/advantage_shaping_response_total_error_max": _max_abs_or_zero(response_conservation_error),
+        "opsd/advantage_shaping_conservation_roundoff_bound_max": _max_abs_or_zero(
+            conservation_roundoff_bound
+        ),
+        "opsd/advantage_shaping_conservation_roundoff_excess_max": _max_abs_or_zero(
+            conservation_roundoff_excess
+        ),
+        "opsd/advantage_shaping_outside_mask_delta_max": _max_abs_or_zero(outside_delta),
+        "opsd/advantage_shaping_pad_delta_max": _max_abs_or_zero(pad_delta),
+        # Prompt tokens are structurally absent from these response-axis tensors.
+        "opsd/advantage_shaping_prompt_token_count": 0.0,
+        "opsd/advantage_shaping_pad_token_count": 0.0,
+        "opsd/advantage_shaping_neg_to_pos_rate": (
+            negative_to_positive.float().sum()
+            / negative_tokens.float().sum().clamp_min(1.0)
+        ).detach().item(),
+        "opsd/advantage_shaping_pos_to_neg_rate": (
+            positive_to_negative.float().sum()
+            / positive_tokens.float().sum().clamp_min(1.0)
+        ).detach().item(),
+    }
+    return shaped_advantages.detach(), metrics
 
 
 def select_parameters_for_balance(actor_module: torch.nn.Module, subset: str) -> list[torch.nn.Parameter]:
@@ -422,13 +854,15 @@ def _grad_norm(loss: torch.Tensor, parameters: Iterable[torch.nn.Parameter]) -> 
         term = grad.float().pow(2).sum()
         norm_sq = term if norm_sq is None else norm_sq + term
     if norm_sq is None:
-        return loss.new_tensor(0.0)
+        norm_sq = loss.new_tensor(0.0, dtype=torch.float32)
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.all_reduce(norm_sq, op=torch.distributed.ReduceOp.SUM)
     return norm_sq.sqrt()
 
 
 def balance_branch_losses(
     actor_module: torch.nn.Module,
-    jsd_loss: torch.Tensor,
+    distill_loss: torch.Tensor,
     rlvr_loss: torch.Tensor,
     *,
     mix_weight: float,
@@ -436,24 +870,24 @@ def balance_branch_losses(
     balance_param_subset: str,
     eps: float = 1e-8,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Return a convex combination of JSD and RLVR losses with optional grad-norm balancing."""
+    """Return a distillation/RLVR mixture with optional grad-norm balancing."""
 
-    jsd_scale, rlvr_scale, metrics = resolve_branch_scales(
+    distill_scale, rlvr_scale, metrics = resolve_branch_scales(
         actor_module,
-        jsd_loss,
+        distill_loss,
         rlvr_loss,
         mix_weight=mix_weight,
         balance_mode=balance_mode,
         balance_param_subset=balance_param_subset,
         eps=eps,
     )
-    loss = (1.0 - mix_weight) * jsd_scale * jsd_loss + mix_weight * rlvr_scale * rlvr_loss
+    loss = (1.0 - mix_weight) * distill_scale * distill_loss + mix_weight * rlvr_scale * rlvr_loss
     return loss, metrics
 
 
 def resolve_branch_scales(
     actor_module: torch.nn.Module,
-    jsd_loss: torch.Tensor,
+    distill_loss: torch.Tensor,
     rlvr_loss: torch.Tensor,
     *,
     mix_weight: float,
@@ -461,24 +895,24 @@ def resolve_branch_scales(
     balance_param_subset: str,
     eps: float = 1e-8,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Resolve detached per-branch balancing scales for JSD and RLVR losses."""
+    """Resolve detached per-branch balancing scales for distillation and RLVR."""
 
     if not 0.0 <= mix_weight <= 1.0:
         raise ValueError(f"mix_weight must be in [0, 1], got {mix_weight}")
 
     if balance_mode == "none" or mix_weight in (0.0, 1.0):
-        one = jsd_loss.new_tensor(1.0)
+        one = distill_loss.new_tensor(1.0)
         return one, one, {}
 
     if balance_mode != "grad_norm":
         raise ValueError(f"Unsupported balance_mode: {balance_mode}")
 
     params = select_parameters_for_balance(actor_module, balance_param_subset)
-    jsd_grad_norm = _grad_norm(jsd_loss, params)
+    distill_grad_norm = _grad_norm(distill_loss, params)
     rlvr_grad_norm = _grad_norm(rlvr_loss, params)
     return resolve_branch_scales_from_grad_norms(
         mix_weight=mix_weight,
-        jsd_grad_norm=jsd_grad_norm,
+        distill_grad_norm=distill_grad_norm,
         rlvr_grad_norm=rlvr_grad_norm,
         eps=eps,
     )
@@ -487,57 +921,73 @@ def resolve_branch_scales(
 def resolve_branch_scales_from_grad_norms(
     *,
     mix_weight: float,
-    jsd_grad_norm: torch.Tensor,
+    distill_grad_norm: torch.Tensor,
     rlvr_grad_norm: torch.Tensor,
     eps: float = 1e-8,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
     """Resolve detached per-branch balancing scales from externally measured grad norms."""
 
-    jsd_scale, rlvr_scale = _compute_branch_scales_from_grad_norms(
-        jsd_grad_norm=jsd_grad_norm,
+    fallback = bool(
+        (not torch.isfinite(distill_grad_norm).item())
+        or (not torch.isfinite(rlvr_grad_norm).item())
+        or distill_grad_norm.detach().item() <= eps
+        or rlvr_grad_norm.detach().item() <= eps
+    )
+    distill_scale, rlvr_scale = _compute_branch_scales_from_grad_norms(
+        distill_grad_norm=distill_grad_norm,
         rlvr_grad_norm=rlvr_grad_norm,
         eps=eps,
     )
     metrics = {
-        "opsd/jsd_grad_norm": jsd_grad_norm.detach().item(),
+        "opsd/distill_grad_norm": distill_grad_norm.detach().item(),
         "opsd/rlvr_grad_norm": rlvr_grad_norm.detach().item(),
-        "opsd/jsd_scale": jsd_scale.detach().item(),
+        "opsd/distill_scale": distill_scale.detach().item(),
         "opsd/rlvr_scale": rlvr_scale.detach().item(),
+        "opsd/grad_norm_fallback": float(fallback),
     }
-    return jsd_scale, rlvr_scale, metrics
+    return distill_scale, rlvr_scale, metrics
 
 
 def _compute_branch_scales_from_grad_norms(
     *,
-    jsd_grad_norm: torch.Tensor,
+    distill_grad_norm: torch.Tensor,
     rlvr_grad_norm: torch.Tensor,
     eps: float = 1e-8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    target_norm = torch.sqrt((jsd_grad_norm + eps) * (rlvr_grad_norm + eps))
+    if (
+        not torch.isfinite(distill_grad_norm).item()
+        or not torch.isfinite(rlvr_grad_norm).item()
+        or distill_grad_norm.detach().item() <= eps
+        or rlvr_grad_norm.detach().item() <= eps
+    ):
+        one = distill_grad_norm.new_tensor(1.0)
+        return one, one
 
-    jsd_scale = (target_norm / (jsd_grad_norm + eps)).detach()
+    target_norm = torch.sqrt(distill_grad_norm * rlvr_grad_norm)
+
+    distill_scale = (target_norm / (distill_grad_norm + eps)).detach()
     rlvr_scale = (target_norm / (rlvr_grad_norm + eps)).detach()
-    return jsd_scale, rlvr_scale
+    return distill_scale, rlvr_scale
 
 
 def combine_branch_losses_from_grad_norms(
-    jsd_loss: torch.Tensor,
+    distill_loss: torch.Tensor,
     rlvr_loss: torch.Tensor,
     *,
     mix_weight: float,
-    jsd_grad_norm: torch.Tensor,
+    distill_grad_norm: torch.Tensor,
     rlvr_grad_norm: torch.Tensor,
     eps: float = 1e-8,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Combine JSD and RLVR losses from externally measured branch grad norms."""
+    """Combine distillation and RLVR losses from externally measured branch norms."""
 
-    jsd_scale, rlvr_scale, metrics = resolve_branch_scales_from_grad_norms(
+    distill_scale, rlvr_scale, metrics = resolve_branch_scales_from_grad_norms(
         mix_weight=mix_weight,
-        jsd_grad_norm=jsd_grad_norm,
+        distill_grad_norm=distill_grad_norm,
         rlvr_grad_norm=rlvr_grad_norm,
         eps=eps,
     )
-    loss = (1.0 - mix_weight) * jsd_scale * jsd_loss + mix_weight * rlvr_scale * rlvr_loss
+    loss = (1.0 - mix_weight) * distill_scale * distill_loss + mix_weight * rlvr_scale * rlvr_loss
     return loss, metrics
 
 
@@ -551,8 +1001,12 @@ def aggregate_token_loss(
     if response_mask.sum().item() <= 0:
         # SDPO-style distillation may legitimately have no eligible tokens in a
         # microbatch. Return a graph-connected zero instead of letting agg_loss
-        # divide by zero and produce NaN.
-        return token_loss.sum() * 0.0
+        # divide by zero and produce NaN. Sanitize before the zero reduction so
+        # masked-out NaN/Inf sentinels cannot survive as ``nonfinite * 0``.
+        finite_token_loss = torch.where(
+            torch.isfinite(token_loss), token_loss, torch.zeros_like(token_loss)
+        )
+        return finite_token_loss.sum() * 0.0
 
     return agg_loss(
         loss_mat=token_loss,

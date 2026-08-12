@@ -4,6 +4,8 @@ hydra:
 
 defaults:
   - ppo_trainer
+  - /optim@actor_rollout_ref.opsd_teacher.optim: fsdp
+  - /engine@actor_rollout_ref.opsd_teacher.fsdp_config: fsdp
   - _self_
 
 data:
@@ -21,6 +23,9 @@ algorithm:
   opsd:
     enable: true
     mode: opsd
+    # null resolves to direct_reverse_kl unless the legacy
+    # advantage_shaping.enable compatibility flag is true.
+    actor_objective: null
     teacher_source: ground_truth
     teacher_model: actor
     teacher_ema_rate: 0.05
@@ -32,29 +37,111 @@ algorithm:
     ground_truth_field: ground_truth_answer
     teacher_prompt_style: append_instruction
     teacher_apply_chat_template_kwargs: {}
-    distill_loss: topk_jsd
-    topk: 16
-    distill_beta: 0.0
-    distill_token_clip: 0.05
-    distill_token_clip_tail: true
+    sdpo_conditioning_mode: prompt_append
+    steering:
+      strict_contract: false
+      layer_fractions: ""
+      expected_model_path: null
+      actor_model_path: null
+      expected_total_layers: null
+      expected_layer_indices: []
+      source_mode: caa
+      caa_scope: same_prompt
+      correct_rollout_aggregation: all
+      activation_aggregation: per_rollout
+      gradient_objective: grpo_advantage
+      gradient_aggregation: per_rollout
+      scale: 1.0
+      normalize: null
+      apply_positions: all_nonpad
+      detach_vectors: true
+      gap_diagnostics:
+        enabled: false
+        output_dir: null
+        interval_steps: 1
+        crossfit_enabled: true
+        fold_seed: 1234
+        full_sequence_ledger: true
+    # OPSDv2's legacy sparse top-k objective is disabled because its union
+    # support overlapped with the collapsed tail bucket. Keep this config as a
+    # reverse-KL-compatible alias for historical launch commands.
+    distill_loss: sampled_reverse_kl
+    topk: null
+    distill_beta: null
+    distill_token_clip: null
+    distill_token_clip_tail: null
     distill_max_response_tokens: null
     mix_weight: 0.5
-    balance_mode: grad_norm
+    balance_mode: none
     balance_param_subset: lm_head
     separate_backward: true
     distill_backward_scale: 1.0
     rlvr_backward_scale: 1.0
     rlvr_warmup_steps: 0
+    teacher_sft_weight: 0.0
+    teacher_sft_target_scope: thinking_and_answer
+    teacher_sft_success_field: acc
+    teacher_sft_success_threshold: 0.5
+    teacher_sft_think_end_tag: "</think>"
     offpolicy_is_mode: sequence
     offpolicy_is_clip: 2.0
     behavior_logprob_source: rollout
     log_diagnostics: false
     debug_print_interval: 0
     debug_num_tokens: 8
+    # Bounded production diagnostics. Each active worker rank records only
+    # actual response-mask positions; prompt and padded positions are excluded
+    # structurally and checked again before every write.
+    token_kl_logging:
+      enabled: true
+      output_dir: null
+      start_step: 1
+      end_step: null
+      interval_steps: 1
+      max_samples_per_rank: 1
+      max_tokens_per_sample: 128
+    advantage_shaping:
+      enable: false
+      score_source: teacher_minus_student_logprob
+      scale: 1.0
+      normalize: std
+      clip_z: 3.0
+      use_distill_mask: true
+      allow_token_sign_flip: false
+      max_response_tokens: null
+      student_rlvr_backward_scale: 1.0
+    audit:
+      enabled: false
+      output_dir: null
+      global_steps: [1, 2, 3]
+      fail_fast: true
+      full_batch_ledger: true
+      reference_forward: true
+      reference_samples_per_rank: 1
+      forward_max_abs_error: 0.05
+      forward_mean_abs_error: 0.005
+      dense_forward_max_abs_error: 0.75
+      dense_forward_mean_abs_error: 0.03
+      # Dense padded vs remove-padding is a cross-kernel diagnostic, not the
+      # production padding oracle. Compact/extra-PAD comparisons remain fatal.
+      dense_forward_fail_fast: false
+      behavior_forward_max_abs_error: 0.75
+      behavior_forward_mean_abs_error: 0.03
+      scalar_atol: 1.0e-5
+      scalar_rtol: 1.0e-4
 
 trainer:
   project_name: verl-opsdv2
 
 actor_rollout_ref:
+  opsd_teacher:
+    model:
+      path: null
+      trust_remote_code: false
+      use_shm: false
+      override_config: {}
+      enable_gradient_checkpointing: true
+      enable_activation_offload: false
+      use_remove_padding: null
   rollout:
     calculate_log_probs: true
